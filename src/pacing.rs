@@ -12,6 +12,9 @@
 //! as a fixed pause, so doesn't delay when the link has already been quiet
 //! for long enough. SDO frames are measured only against SDO frames,
 //! so other traffic never delays them.
+//!
+//! A reply arriving during the wait restarts the gap for a request which
+//! expects a reply, up to the client's response timeout; then it is sent anyway.
 
 use embassy_time::Duration;
 

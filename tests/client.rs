@@ -10,7 +10,7 @@ use std::vec::Vec;
 
 use canopen_async::{SdoClient, SdoError, SdoOverrides, SeekFrom, StreamReader, StreamSeeker};
 use common::{MockTx, TestFrame};
-use embassy_time::{Duration, Instant};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_can::{Frame, Id, StandardId};
 use futures::executor::block_on;
 use futures::join;
@@ -575,4 +575,81 @@ fn block_download_segments_wait_for_block_segment_gap() {
     let start = Instant::now();
     run_with_batches(&h, h.client.write_block(IDX, SUB, &mut Bytes(&[0; 28]), 28, false), batches).unwrap();
     assert!(start.elapsed() >= Duration::from_millis(20), "took {:?}", start.elapsed());
+}
+
+#[test]
+fn late_replies_during_gap_are_not_taken_for_the_next_request() {
+    // Regression: a late reply restarts the gap. The wait before arming ended
+    // at the old deadline, and the rest of the gap was waited out with
+    // the request armed but not sent: a second late reply completed it.
+    const GAP: Duration = Duration::from_millis(100);
+    let tx = MockTx::default();
+    let sent = tx.sent.clone();
+    let mut client = SdoClient::new(NODE_ID, tx, Duration::from_millis(500)).unwrap();
+    client.use_overrides(SdoOverrides::new().tx_gap(GAP));
+    let ack = Harness::response(0x60, [0; 4]);
+
+    // Traffic on the link: the gap starts here
+    client.process_frame(&ack);
+    let start = Instant::now();
+    let server = async {
+        Timer::at(start + Duration::from_millis(50)).await;
+        client.process_frame(&ack); // moves the deadline from 100 to 150 ms
+        Timer::at(start + Duration::from_millis(120)).await;
+        assert!(sent.borrow().is_empty(), "sent before the link was quiet");
+        client.process_frame(&ack); // moves the deadline to 220 ms
+        let last_reply = Instant::now();
+        while sent.borrow().is_empty() {
+            futures_ext::yield_once().await;
+        }
+        assert!(last_reply.elapsed() >= GAP);
+        // The real answer: the server rejects the write
+        client.process_frame(&Harness::response(0x80, 0x0800_0022u32.to_le_bytes()));
+    };
+    let (result, ()) = block_on(async { join!(client.write_expedited(IDX, SUB, &[0]), server) });
+    assert_eq!(result.unwrap_err(), SdoError::SdoAbort(0x0800_0022));
+}
+
+#[test]
+fn constant_replies_do_not_postpone_a_request_forever() {
+    // Replies keep coming faster than the gap (e.g. to a second master):
+    // the request goes out anyway once the client's timeout (100 ms) has passed.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().tx_gap(Duration::from_millis(50)));
+    // Segment ack: never a valid reply to the write below
+    let noise = Harness::raw_response(&[0x20, 0, 0, 0, 0, 0, 0, 0]);
+
+    h.client.process_frame(&noise);
+    let start = Instant::now();
+    let server = async {
+        while h.sent.borrow().is_empty() && start.elapsed() < Duration::from_secs(2) {
+            h.client.process_frame(&noise);
+            Timer::after_millis(5).await;
+        }
+        let waited = start.elapsed();
+        h.client.process_frame(&Harness::response(0x60, [0; 4]));
+        waited
+    };
+    let (result, waited) =
+        block_on(async { join!(h.client.write_expedited(IDX, SUB, &[0]), server) });
+    result.unwrap();
+    assert!(waited >= Duration::from_millis(100), "took {waited:?}");
+    assert!(waited < Duration::from_secs(2), "request was never sent");
+}
+
+#[test]
+fn block_upload_frames_wait_for_tx_gap() {
+    // The start, sub-block ack and end confirmation frames each wait 5 ms
+    // after the server's last frame. The initiate finds the link quiet.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().tx_gap(Duration::from_millis(5)));
+    let mut buf = [0u8; 32];
+    let start = Instant::now();
+    run_with_batches(
+        &h,
+        h.client.read_block(IDX, SUB, &mut buf, true),
+        block_upload_batches(0xC6, 10u32.to_le_bytes()),
+    )
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(15), "took {:?}", start.elapsed());
 }

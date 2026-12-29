@@ -207,18 +207,6 @@ enum SdoRequest<'a> {
     },
 }
 
-impl SdoRequest<'_> {
-    fn kind(&self) -> TxKind {
-        match self {
-            SdoRequest::UploadExpedited { .. }
-            | SdoRequest::DownloadExpedited { .. }
-            | SdoRequest::InitiateSegmentedDownload { .. }
-            | SdoRequest::UploadSegment { .. }
-            | SdoRequest::DownloadSegment { .. } => TxKind::Sdo,
-        }
-    }
-}
-
 struct PendingGuard<'a> {
     pending: &'a RefCell<Option<Pending>>,
 }
@@ -274,7 +262,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
     ) -> Result<R, SdoError<TX::Error>> {
         // Wait out the gap before arming the pending state; late reply
         // to an earlier request cannot be taken for this one while waiting
-        self.pace(request_to_send.kind()).await;
+        self.wait_quiet().await;
         *self.state.pending.borrow_mut() = Some(pending_state);
         let _guard = PendingGuard::new(&self.state.pending);
         response_signal.reset();
@@ -673,7 +661,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         let mut crc_digest = XMODEM.digest();
 
         // --- 1. Initiate Block Upload ---
-        self.pace(TxKind::Sdo).await;
+        self.wait_quiet().await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockUploadInitiate { index, sub });
         let _guard = PendingGuard::new(&self.state.pending);
         self.state.sig_block_upload_init.reset();
@@ -834,7 +822,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         let mut crc_digest = XMODEM.digest();
 
         // --- Initiate Block Download ---
-        self.pace(TxKind::Sdo).await;
+        self.wait_quiet().await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockDownloadInitiate { index, sub });
         let _guard = PendingGuard::new(&self.state.pending);
         self.state.sig_block_init.reset();
@@ -974,7 +962,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
             (7 - last_segment_len) as u8
         };
 
-        self.pace(TxKind::Sdo).await;
+        self.wait_quiet().await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockDownloadEnd);
         self.state.sig_ack.reset();
 
@@ -1106,15 +1094,16 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         self.transmit(kind, &frame).await
     }
 
-    /// Transmit an arbitrary frame through the client's transmitter. Used by
-    /// [`NodeClient`](crate::NodeClient) for the non-SDO traffic (SYNC,
-    /// RPDOs) that shares the bus handle.
+    /// Transmit an arbitrary frame through the client's transmitter.
+    /// Used by [`NodeClient`](crate::NodeClient) for the non-SDO traffic
+    /// (SYNC, RPDOs) that shares the bus handle.
     pub(crate) async fn transmit_raw(&self, kind: TxKind, frame: &FRAME) -> Result<(), TX::Error> {
+        self.pace(kind).await;
         self.transmit(kind, frame).await
     }
 
     /// Wait out the gap configured for `kind` (see [`SdoOverrides::tx_gap`])
-    /// Returns immediately if no delay was requested
+    /// Returns immediately if no delay was requested. Waits once
     async fn pace(&self, kind: TxKind) {
         if let Some(gap) = self.overrides.tx_gaps.get(kind) {
             let reference = if kind.is_sdo() {
@@ -1126,9 +1115,24 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         }
     }
 
-    /// Single point which (optionally) waits, transmits, updates timestamp, returns result
+    /// Wait before arming a request until the link has been quiet for at least `tx_gap`.
+    /// A late reply restarts the gap & is ignored; gives up at max(gap, timeout)
+    async fn wait_quiet(&self) {
+        let Some(gap) = self.overrides.tx_gaps.get(TxKind::Sdo) else {
+            return;
+        };
+        let _ = embassy_time::with_timeout(self.timeout.max(gap), async {
+            while Instant::now() < self.last_sdo.get() + gap {
+                Timer::at(self.last_sdo.get() + gap).await;
+            }
+        })
+        .await;
+    }
+
+    /// Single point which transmits, updates timestamp, returns result.
+    /// Does not wait for the gap: callers do it first, using [`Self::pace`],
+    /// or [`Self::wait_quiet`]
     async fn transmit(&self, kind: TxKind, frame: &FRAME) -> Result<(), TX::Error> {
-        self.pace(kind).await;
         let result = self.can_tx.lock().await.transmit(frame).await;
         let now = Instant::now();
         if kind.is_sdo() {
@@ -1226,6 +1230,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         seqno: u8,
         last_segment: bool,
     ) -> Result<(), TX::Error> {
+        self.pace(TxKind::SdoBlockSegment).await;
         self.send_payload(TxKind::SdoBlockSegment, &encode_block_download_segment(segment_data, seqno, last_segment))
             .await
     }
@@ -1245,14 +1250,17 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
     }
 
     async fn send_start_block_upload(&self) -> Result<(), TX::Error> {
+        self.pace(TxKind::Sdo).await;
         self.send_payload(TxKind::Sdo, &encode_start_block_upload()).await
     }
 
     async fn send_block_upload_ack(&self, ackseq: u8, blksize: u8) -> Result<(), TX::Error> {
+        self.pace(TxKind::Sdo).await;
         self.send_payload(TxKind::Sdo, &encode_block_upload_ack(ackseq, blksize)).await
     }
 
     async fn send_end_block_upload_confirmation(&self) -> Result<(), TX::Error> {
+        self.pace(TxKind::Sdo).await;
         self.send_payload(TxKind::Sdo, &encode_end_block_upload_confirmation()).await
     }
 }
