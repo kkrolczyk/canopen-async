@@ -100,15 +100,15 @@ pub trait StreamSeeker<E> {
 /// so settings can be added without breaking existing code:
 ///
 /// ```
-/// use canopen_async::{SdoOverrides, TxGaps, TxKind};
+/// use canopen_async::SdoOverrides;
 /// use embassy_time::Duration;
 ///
+/// // 2 ms before every SDO frame and RPDO,
+/// // but 1 ms between block-download segments
 /// const OVERRIDES: SdoOverrides = SdoOverrides::new()
 ///     .read_blksize(4)
-///     .tx_gaps(
-///         TxGaps::all(Duration::from_millis(2))
-///             .set(TxKind::SdoBlockSegment, Duration::from_millis(1)),
-///     );
+///     .tx_gap(Duration::from_millis(2))
+///     .block_segment_gap(Duration::from_millis(1));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -129,15 +129,25 @@ impl SdoOverrides {
         self
     }
 
-    /// Minimum quiet time on the link (~delay, but not fixed)
-    /// before each kind of frame the client sends; see [`TxGaps`]
-    pub const fn tx_gaps(mut self, gaps: TxGaps) -> Self {
-        self.tx_gaps = gaps;
+    /// Minimum quiet time on the link before every SDO/RPDO frame
+    /// (except aborts and block-download segments, see `block_segment_gap`).
+    /// Measured from the last frame, so not a fixed delay:
+    /// tx won't wait if link was idle long enough. SYNC and NMT are never paced.
+    pub const fn tx_gap(mut self, gap: Duration) -> Self {
+        self.tx_gaps.tx = Some(gap);
+        self
+    }
+
+    /// Minimum quiet time between block-download data segments,
+    /// which are sent back to back within a sub-block.
+    /// Independent of [`tx_gap`](Self::tx_gap), which never applies to them.
+    pub const fn block_segment_gap(mut self, gap: Duration) -> Self {
+        self.tx_gaps.block_segment = Some(gap);
         self
     }
 }
 
-// last_sdo/other_tx track the time needed to delay next TX
+// last_sdo/last_other_tx track the time needed to delay next TX
 pub struct SdoClient<FRAME, TX: CanTx<Frame = FRAME>> {
     node_id: u8,
     request_lock: Mutex<NoopRawMutex, ()>,
@@ -202,10 +212,9 @@ impl SdoRequest<'_> {
         match self {
             SdoRequest::UploadExpedited { .. }
             | SdoRequest::DownloadExpedited { .. }
-            | SdoRequest::InitiateSegmentedDownload { .. } => TxKind::SdoInitiate,
-            SdoRequest::UploadSegment { .. } | SdoRequest::DownloadSegment { .. } => {
-                TxKind::SdoSegment
-            }
+            | SdoRequest::InitiateSegmentedDownload { .. }
+            | SdoRequest::UploadSegment { .. }
+            | SdoRequest::DownloadSegment { .. } => TxKind::Sdo,
         }
     }
 }
@@ -664,7 +673,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         let mut crc_digest = XMODEM.digest();
 
         // --- 1. Initiate Block Upload ---
-        self.pace(TxKind::SdoInitiate).await;
+        self.pace(TxKind::Sdo).await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockUploadInitiate { index, sub });
         let _guard = PendingGuard::new(&self.state.pending);
         self.state.sig_block_upload_init.reset();
@@ -825,7 +834,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         let mut crc_digest = XMODEM.digest();
 
         // --- Initiate Block Download ---
-        self.pace(TxKind::SdoInitiate).await;
+        self.pace(TxKind::Sdo).await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockDownloadInitiate { index, sub });
         let _guard = PendingGuard::new(&self.state.pending);
         self.state.sig_block_init.reset();
@@ -965,7 +974,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
             (7 - last_segment_len) as u8
         };
 
-        self.pace(TxKind::SdoBlockControl).await;
+        self.pace(TxKind::Sdo).await;
         *self.state.pending.borrow_mut() = Some(Pending::BlockDownloadEnd);
         self.state.sig_ack.reset();
 
@@ -1104,7 +1113,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         self.transmit(kind, frame).await
     }
 
-    /// Frame type decides how long should client wait (see [`TxGaps`])
+    /// Wait out the gap configured for `kind` (see [`SdoOverrides::tx_gap`])
     /// Returns immediately if no delay was requested
     async fn pace(&self, kind: TxKind) {
         if let Some(gap) = self.overrides.tx_gaps.get(kind) {
@@ -1167,7 +1176,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
     }
 
     async fn send_sdo_upload_request(&self, index: u16, subindex: u8) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoInitiate, &encode_upload_request(index, subindex)).await
+        self.send_payload(TxKind::Sdo, &encode_upload_request(index, subindex)).await
     }
 
     async fn send_sdo_download_request(
@@ -1176,7 +1185,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         subindex: u8,
         data: &[u8],
     ) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoInitiate, &encode_download_expedited(index, subindex, data)).await
+        self.send_payload(TxKind::Sdo, &encode_download_expedited(index, subindex, data)).await
     }
 
     async fn send_initiate_segmented_download(
@@ -1185,7 +1194,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         sub: u8,
         size: u32,
     ) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoInitiate, &encode_initiate_segmented_download(index, sub, size)).await
+        self.send_payload(TxKind::Sdo, &encode_initiate_segmented_download(index, sub, size)).await
     }
 
     async fn send_sdo_download_segment(
@@ -1194,11 +1203,11 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         toggle: bool,
         last: bool,
     ) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoSegment, &encode_download_segment(segment_data, toggle, last)).await
+        self.send_payload(TxKind::Sdo, &encode_download_segment(segment_data, toggle, last)).await
     }
 
     async fn send_sdo_request_upload_segment(&self, toggle: bool) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoSegment, &encode_upload_segment_request(toggle)).await
+        self.send_payload(TxKind::Sdo, &encode_upload_segment_request(toggle)).await
     }
 
     async fn send_initiate_block_download(
@@ -1208,7 +1217,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         size: u32,
         crc: bool,
     ) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoInitiate, &encode_initiate_block_download(index, sub, size, crc)).await
+        self.send_payload(TxKind::Sdo, &encode_initiate_block_download(index, sub, size, crc)).await
     }
 
     async fn send_block_download_segment(
@@ -1222,7 +1231,7 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
     }
 
     async fn send_end_block_download(&self, unused_bytes: u8, crc: u16) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoBlockControl, &encode_end_block_download(unused_bytes, crc)).await
+        self.send_payload(TxKind::Sdo, &encode_end_block_download(unused_bytes, crc)).await
     }
 
     async fn send_initiate_block_upload(
@@ -1232,18 +1241,18 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         blksize: u8,
         crc: bool,
     ) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoInitiate, &encode_initiate_block_upload(index, sub, blksize, crc)).await
+        self.send_payload(TxKind::Sdo, &encode_initiate_block_upload(index, sub, blksize, crc)).await
     }
 
     async fn send_start_block_upload(&self) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoBlockControl, &encode_start_block_upload()).await
+        self.send_payload(TxKind::Sdo, &encode_start_block_upload()).await
     }
 
     async fn send_block_upload_ack(&self, ackseq: u8, blksize: u8) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoBlockControl, &encode_block_upload_ack(ackseq, blksize)).await
+        self.send_payload(TxKind::Sdo, &encode_block_upload_ack(ackseq, blksize)).await
     }
 
     async fn send_end_block_upload_confirmation(&self) -> Result<(), TX::Error> {
-        self.send_payload(TxKind::SdoBlockControl, &encode_end_block_upload_confirmation()).await
+        self.send_payload(TxKind::Sdo, &encode_end_block_upload_confirmation()).await
     }
 }

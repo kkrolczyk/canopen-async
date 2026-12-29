@@ -8,9 +8,9 @@ use core::cell::RefCell;
 use std::rc::Rc;
 use std::vec::Vec;
 
-use canopen_async::{SdoClient, SdoError, SdoOverrides};
+use canopen_async::{SdoClient, SdoError, SdoOverrides, SeekFrom, StreamReader, StreamSeeker};
 use common::{MockTx, TestFrame};
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant};
 use embedded_can::{Frame, Id, StandardId};
 use futures::executor::block_on;
 use futures::join;
@@ -73,7 +73,7 @@ where
         while batches.peek().is_some() {
             let tx_count = harness.sent.borrow().len();
             if tx_count > seen_tx {
-                seen_tx = tx_count;
+                seen_tx += 1;
                 for resp in batches.next().unwrap() {
                     harness.client.process_frame(&resp);
                 }
@@ -544,4 +544,35 @@ fn read_block_without_size_uses_end_frame_n_bits() {
     assert_eq!(buf[..10], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     // The padding bytes must not leak into the buffer
     assert!(!buf[10..].contains(&0xEE));
+}
+
+/// In-memory stream for block downloads (no retransmission support).
+struct Bytes<'a>(&'a [u8]);
+impl<E> StreamReader<E> for Bytes<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, SdoError<E>> {
+        let n = buf.len().min(self.0.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+impl<E> StreamSeeker<E> for Bytes<'_> {
+    async fn seek(&mut self, _: SeekFrom) -> Result<u64, SdoError<E>> { unimplemented!() }
+}
+
+#[test]
+fn block_download_segments_wait_for_block_segment_gap() {
+    // 4 segments in one sub-block, sent with no reply in between:
+    // if unpaced - the whole transfer takes less than 1 ms. Here - each segment waits 5ms.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().block_segment_gap(Duration::from_millis(5)));
+    let batches = vec![
+        vec![Harness::response(0xA0, [4, 0, 0, 0])], // initiate ok, blksize 4
+        vec![], vec![], vec![],                      // segments 1..3
+        vec![Harness::raw_response(&[0xA2, 4, 4, 0, 0, 0, 0, 0])], // ack 1..4
+        vec![Harness::raw_response(&[0xA1, 0, 0, 0, 0, 0, 0, 0])], // end ok
+    ];
+    let start = Instant::now();
+    run_with_batches(&h, h.client.write_block(IDX, SUB, &mut Bytes(&[0; 28]), 28, false), batches).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(20), "took {:?}", start.elapsed());
 }
