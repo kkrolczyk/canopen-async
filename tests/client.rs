@@ -292,6 +292,68 @@ fn stale_frame_does_not_eat_pending_request() {
     assert_eq!(result.unwrap(), 0x1234);
 }
 
+/// Server response frame for an object other than the test one.
+fn other_object_response(cs: u8, tail: [u8; 4]) -> TestFrame {
+    Harness::raw_response(&[cs, 0x34, 0x12, SUB, tail[0], tail[1], tail[2], tail[3]])
+}
+
+#[test]
+fn late_read_reply_for_another_object_is_ignored() {
+    // Regression: only the command specifier was compared, so a late reply to
+    // an earlier, timed out read failed the current one with InvalidResponse.
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.read_expedited(IDX, SUB),
+        vec![vec![
+            other_object_response(0x4B, [0xFF, 0xFF, 0, 0]),
+            Harness::response(0x4B, [0x34, 0x12, 0, 0]),
+        ]],
+    );
+    assert_eq!(result.unwrap(), 0x1234);
+}
+
+#[test]
+fn late_write_ack_for_another_object_is_ignored() {
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.write_expedited(IDX, SUB, &[1]),
+        vec![vec![other_object_response(0x60, [0; 4]), Harness::response(0x60, [0; 4])]],
+    );
+    result.unwrap();
+    // The request was not given up: no abort sent
+    assert_eq!(h.sent_payloads().len(), 1);
+}
+
+#[test]
+fn late_abort_for_another_object_is_ignored() {
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.write_expedited(IDX, SUB, &[1]),
+        vec![vec![
+            other_object_response(0x80, 0x0602_0000u32.to_le_bytes()),
+            Harness::response(0x60, [0; 4]),
+        ]],
+    );
+    result.unwrap();
+}
+
+#[test]
+fn abort_for_this_or_unspecified_object_fails_the_request() {
+    let code = 0x0602_0000u32.to_le_bytes();
+    for abort in [
+        Harness::response(0x80, code),
+        // Object not specified by the server: 0x0000:00
+        Harness::raw_response(&[0x80, 0, 0, 0, code[0], code[1], code[2], code[3]]),
+    ] {
+        let h = Harness::new();
+        let result = run_with_responses(&h, h.client.read_expedited(IDX, SUB), vec![abort]);
+        assert_eq!(result.unwrap_err(), SdoError::SdoAbort(0x0602_0000));
+    }
+}
+
 mod typed {
     use super::*;
     use canopen_async::{Domain, SdoEntry, VisibleString};

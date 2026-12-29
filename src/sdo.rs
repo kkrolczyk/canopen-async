@@ -421,18 +421,15 @@ impl<FRAME: Frame, TX: CanTx<Frame = FRAME>> SdoClient<FRAME, TX> {
         self.last_sdo.set(Instant::now());
 
         // Ignore frames that cannot belong to the pending request (stale or
-        // duplicated responses): consuming the pending state for them would
-        // turn the real response into a timeout.
+        // duplicated responses, or for another object): consuming the pending
+        // state for them would fail the request or time out the real response.
         {
             let pending = self.state.pending.borrow();
             let Some(pending) = *pending else {
                 // Frame arrived after a timeout but before the guard dropped
                 return;
             };
-            let Some(&command) = frame.data().first() else {
-                return; // Empty frame is never a valid SDO response
-            };
-            if !crate::protocol::response_matches(pending, command) {
+            if !crate::protocol::response_matches(pending, frame.data()) {
                 return;
             }
         }
