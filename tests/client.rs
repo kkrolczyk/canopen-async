@@ -659,8 +659,8 @@ fn late_replies_during_gap_are_not_taken_for_the_next_request() {
         client.process_frame(&ack); // moves the deadline from 100 to 150 ms
         Timer::at(start + Duration::from_millis(120)).await;
         assert!(sent.borrow().is_empty(), "sent before the link was quiet");
-        client.process_frame(&ack); // moves the deadline to 220 ms
         let last_reply = Instant::now();
+        client.process_frame(&ack); // moves the deadline to 220 ms
         while sent.borrow().is_empty() {
             futures_ext::yield_once().await;
         }
